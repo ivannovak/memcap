@@ -1,4 +1,4 @@
-//! Layer-0 OS containment supervisor: whole-tree physical-footprint capping, wall-clock deadline,
+//! Layer-0 OS containment supervisor: whole-tree physical-footprint trigger, wall-clock deadline,
 //! and kernel parent-death reaping (zero external crate dependencies).
 
 use std::collections::{BTreeSet, VecDeque};
@@ -16,6 +16,7 @@ pub const EXIT_PARENT_DIED: i32 = 138;
 
 pub const DEFAULT_MAX_FOOTPRINT_MIB: u64 = 384;
 pub const DEFAULT_POLL_MS: u64 = 50;
+pub const DEFAULT_MAX_TREE_PIDS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct CapConfig {
@@ -23,6 +24,8 @@ pub struct CapConfig {
     pub poll_interval: Duration,
     pub timeout: Option<Duration>,
     pub parent_tether: bool,
+    /// Fail-closed ceiling on enumerated processes in the supervised tree (default 4096).
+    pub max_tree_pids: usize,
 }
 
 impl Default for CapConfig {
@@ -32,6 +35,7 @@ impl Default for CapConfig {
             poll_interval: Duration::from_millis(DEFAULT_POLL_MS),
             timeout: None,
             parent_tether: true,
+            max_tree_pids: DEFAULT_MAX_TREE_PIDS,
         }
     }
 }
@@ -41,9 +45,16 @@ pub enum CapTermination {
     Exited(i32),
     Signaled(i32),
     FootprintExceeded { peak_bytes: u64, limit_bytes: u64 },
+    TreeTruncated { seen: usize, limit: usize },
     TimedOut,
     ParentDied,
     SupervisorSignaled(i32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeSnapshot {
+    pub pids: Vec<u32>,
+    pub truncated: bool,
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -53,6 +64,10 @@ pub enum CapTermination {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+
+    mod abi {
+        include!(concat!(env!("OUT_DIR"), "/darwin_abi.rs"));
+    }
 
     const RUSAGE_INFO_V4: c_int = 4;
     const RI_PHYS_FOOTPRINT_OFFSET: usize = 72;
@@ -70,9 +85,11 @@ mod platform {
     pub const SIGTERM: c_int = 15;
     pub const SIG_DFL: usize = 0;
     pub const SIG_IGN: usize = 1;
+    const SIG_ERR: usize = usize::MAX;
 
     const F_SETFD: c_int = 2;
     const FD_CLOEXEC: c_int = 1;
+    const EINTR: c_int = 4;
 
     #[repr(C, align(8))]
     struct RusageInfoV4Buf([u8; 296]);
@@ -87,6 +104,25 @@ mod platform {
         pub data: isize,
         pub udata: *mut c_void,
     }
+
+    // Compile-time ABI pin verified against the installed macOS SDK headers by build.rs.
+    const _: () = {
+        assert!(RUSAGE_INFO_V4 == abi::SDK_RUSAGE_INFO_V4);
+        assert!(std::mem::size_of::<RusageInfoV4Buf>() == abi::SDK_RUSAGE_INFO_V4_SIZE);
+        assert!(RI_PHYS_FOOTPRINT_OFFSET == abi::SDK_RI_PHYS_FOOTPRINT_OFFSET);
+        assert!(RI_PHYS_FOOTPRINT_OFFSET + 8 <= std::mem::size_of::<RusageInfoV4Buf>());
+        assert!(PROC_PGRP_ONLY == abi::SDK_PROC_PGRP_ONLY);
+        assert!(PROC_PPID_ONLY == abi::SDK_PROC_PPID_ONLY);
+        assert!(std::mem::size_of::<Kevent>() == abi::SDK_KEVENT_SIZE);
+        assert!(EVFILT_PROC == abi::SDK_EVFILT_PROC);
+        assert!(EVFILT_SIGNAL == abi::SDK_EVFILT_SIGNAL);
+        assert!(EV_ADD == abi::SDK_EV_ADD);
+        assert!(EV_ONESHOT == abi::SDK_EV_ONESHOT);
+        assert!(NOTE_EXIT == abi::SDK_NOTE_EXIT);
+        assert!(SIGINT == abi::SDK_SIGINT);
+        assert!(SIGKILL == abi::SDK_SIGKILL);
+        assert!(SIGTERM == abi::SDK_SIGTERM);
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -139,8 +175,9 @@ mod platform {
         u64::from_ne_bytes(bytes)
     }
 
-    fn list_pids_by(filter_type: u32, typeinfo: u32) -> Vec<u32> {
-        let mut cap: usize = 64;
+    fn list_pids_by(filter_type: u32, typeinfo: u32, max_pids: usize) -> (Vec<u32>, bool) {
+        let hard_cap = max_pids.max(1);
+        let mut cap: usize = 64.min(hard_cap.saturating_add(1));
         loop {
             let mut buf: Vec<i32> = vec![0; cap];
             let byte_cap = (cap * std::mem::size_of::<i32>()) as c_int;
@@ -148,53 +185,82 @@ mod platform {
                 proc_listpids(filter_type, typeinfo, buf.as_mut_ptr() as *mut c_void, byte_cap)
             };
             if written <= 0 {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             let count = (written as usize) / std::mem::size_of::<i32>();
-            if count < cap || cap >= 4096 {
-                return buf[..count]
+            if count < cap {
+                let pids = buf[..count]
                     .iter()
                     .copied()
                     .filter(|&p| p > 1)
                     .map(|p| p as u32)
                     .collect();
+                return (pids, false);
             }
-            cap *= 2;
+            if cap > hard_cap {
+                let pids = buf[..count]
+                    .iter()
+                    .copied()
+                    .filter(|&p| p > 1)
+                    .map(|p| p as u32)
+                    .collect();
+                return (pids, true);
+            }
+            cap = (cap * 2).min(hard_cap.saturating_add(1));
         }
     }
 
-    fn list_pgrp_pids(pgid: u32) -> Vec<u32> {
-        list_pids_by(PROC_PGRP_ONLY, pgid)
-    }
-
-    fn list_direct_children(ppid: u32) -> Vec<u32> {
-        list_pids_by(PROC_PPID_ONLY, ppid)
-    }
-
-    pub fn collect_tree_pids(root_pid: u32, child_pgid: u32) -> Vec<u32> {
+    pub fn collect_tree_pids_bounded(
+        root_pid: u32,
+        child_pgid: u32,
+        max_pids: usize,
+    ) -> TreeSnapshot {
+        let limit = max_pids.max(1);
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
+        let mut truncated = false;
 
         if root_pid > 1 {
             seen.insert(root_pid);
             queue.push_back(root_pid);
         }
-        for p in list_pgrp_pids(child_pgid) {
-            if seen.insert(p) {
+        let (pgrp_pids, pgrp_trunc) = list_pids_by(PROC_PGRP_ONLY, child_pgid, limit);
+        if pgrp_trunc {
+            truncated = true;
+        }
+        for p in pgrp_pids {
+            if !seen.contains(&p) {
+                if seen.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                seen.insert(p);
                 queue.push_back(p);
             }
         }
         while let Some(pid) = queue.pop_front() {
-            for child in list_direct_children(pid) {
-                if seen.insert(child) {
+            let (children, child_trunc) = list_pids_by(PROC_PPID_ONLY, pid, limit);
+            if child_trunc {
+                truncated = true;
+            }
+            for child in children {
+                if !seen.contains(&child) {
+                    if seen.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    seen.insert(child);
                     queue.push_back(child);
                 }
             }
-            if seen.len() >= 4096 {
+            if truncated {
                 break;
             }
         }
-        seen.into_iter().collect()
+        TreeSnapshot {
+            pids: seen.into_iter().collect(),
+            truncated,
+        }
     }
 
     pub fn send_sigkill_pgid(pgid: u32) {
@@ -220,6 +286,8 @@ mod platform {
     pub struct KqGuard {
         fd: c_int,
         parent_pid: Option<u32>,
+        prev_sigterm: usize,
+        prev_sigint: usize,
     }
 
     impl KqGuard {
@@ -231,12 +299,10 @@ mod platform {
             }
             set_cloexec(fd);
 
-            // Ignore SIGTERM/SIGINT in the supervisor so kqueue delivers them cleanly as events.
-            // Child processes reset these to SIG_DFL in pre_exec.
-            unsafe {
-                signal(SIGTERM, SIG_IGN);
-                signal(SIGINT, SIG_IGN);
-            }
+            // Ignore SIGTERM/SIGINT only for the lifetime of this guard so kqueue delivers them
+            // cleanly as events; prior dispositions are restored on Drop for library callers.
+            let prev_sigterm = unsafe { signal(SIGTERM, SIG_IGN) };
+            let prev_sigint = unsafe { signal(SIGINT, SIG_IGN) };
 
             let sig_events = [
                 Kevent {
@@ -269,6 +335,12 @@ mod platform {
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 unsafe {
+                    if prev_sigterm != SIG_ERR {
+                        signal(SIGTERM, prev_sigterm);
+                    }
+                    if prev_sigint != SIG_ERR {
+                        signal(SIGINT, prev_sigint);
+                    }
                     close(fd);
                 }
                 return Err(err);
@@ -287,11 +359,8 @@ mod platform {
                 let prc = unsafe {
                     kevent(fd, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null())
                 };
-                if prc < 0 {
-                    // ESRCH (3) means parent exited before we attached.
-                    if io::Error::last_os_error().raw_os_error() == Some(3) {
-                        parent_already_dead = true;
-                    }
+                if prc < 0 && io::Error::last_os_error().raw_os_error() == Some(3) {
+                    parent_already_dead = true;
                 }
                 // Re-check getppid() after attaching kqueue to close the fork-to-attach race.
                 if unsafe { getppid() } != initial_ppid {
@@ -306,6 +375,8 @@ mod platform {
                 Self {
                     fd,
                     parent_pid: tracked_ppid,
+                    prev_sigterm,
+                    prev_sigint,
                 },
                 parent_already_dead,
             ))
@@ -350,7 +421,18 @@ mod platform {
                     &ts,
                 )
             };
-            if n <= 0 {
+            if n < 0 {
+                let err = io::Error::last_os_error().raw_os_error();
+                if self.parent_died_now() {
+                    return WakeReason::ParentDied;
+                }
+                // Guard against busy-spinning at 100% CPU on any persistent non-EINTR kevent error.
+                if err != Some(EINTR) && !timeout.is_zero() {
+                    std::thread::sleep(timeout);
+                }
+                return WakeReason::PollTick;
+            }
+            if n == 0 {
                 if self.parent_died_now() {
                     return WakeReason::ParentDied;
                 }
@@ -374,6 +456,12 @@ mod platform {
     impl Drop for KqGuard {
         fn drop(&mut self) {
             unsafe {
+                if self.prev_sigterm != SIG_ERR {
+                    signal(SIGTERM, self.prev_sigterm);
+                }
+                if self.prev_sigint != SIG_ERR {
+                    signal(SIGINT, self.prev_sigint);
+                }
                 let _ = close(self.fd);
             }
         }
@@ -404,6 +492,7 @@ mod platform {
     pub const SIGKILL: c_int = 9;
     pub const SIGTERM: c_int = 15;
     pub const SIG_DFL: usize = 0;
+    const SIG_ERR: usize = usize::MAX;
 
     static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -461,24 +550,38 @@ mod platform {
         out
     }
 
-    pub fn collect_tree_pids(root_pid: u32, _child_pgid: u32) -> Vec<u32> {
+    pub fn collect_tree_pids_bounded(
+        root_pid: u32,
+        _child_pgid: u32,
+        max_pids: usize,
+    ) -> TreeSnapshot {
+        let limit = max_pids.max(1);
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
+        let mut truncated = false;
         if root_pid > 1 {
             seen.insert(root_pid);
             queue.push_back(root_pid);
         }
         while let Some(pid) = queue.pop_front() {
             for child in list_direct_children(pid) {
-                if seen.insert(child) {
+                if !seen.contains(&child) {
+                    if seen.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    seen.insert(child);
                     queue.push_back(child);
                 }
             }
-            if seen.len() >= 4096 {
+            if truncated {
                 break;
             }
         }
-        seen.into_iter().collect()
+        TreeSnapshot {
+            pids: seen.into_iter().collect(),
+            truncated,
+        }
     }
 
     pub fn send_sigkill_pgid(pgid: u32) {
@@ -503,23 +606,30 @@ mod platform {
 
     pub struct KqGuard {
         parent_pid: Option<u32>,
+        prev_sigterm: usize,
+        prev_sigint: usize,
     }
 
     impl KqGuard {
         pub fn new(parent_tether: bool) -> io::Result<(Self, bool)> {
             let initial_ppid = unsafe { getppid() };
             RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
-            unsafe {
-                signal(SIGTERM, on_signal as usize);
-                signal(SIGINT, on_signal as usize);
-            }
+            let prev_sigterm = unsafe { signal(SIGTERM, on_signal as usize) };
+            let prev_sigint = unsafe { signal(SIGINT, on_signal as usize) };
             let tracked = if parent_tether && initial_ppid > 1 {
                 Some(initial_ppid as u32)
             } else {
                 None
             };
             let dead = tracked.is_some_and(|p| unsafe { getppid() as u32 != p });
-            Ok((Self { parent_pid: tracked }, dead))
+            Ok((
+                Self {
+                    parent_pid: tracked,
+                    prev_sigterm,
+                    prev_sigint,
+                },
+                dead,
+            ))
         }
 
         pub fn watch_child(&self, _child_pid: u32) {}
@@ -529,22 +639,34 @@ mod platform {
         }
 
         pub fn wait_events(&self, timeout: Duration) -> WakeReason {
-            let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
-            if sig != 0 {
-                return WakeReason::Signal(sig);
+            let until = Instant::now() + timeout;
+            loop {
+                let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+                if sig != 0 {
+                    return WakeReason::Signal(sig);
+                }
+                if self.parent_died_now() {
+                    return WakeReason::ParentDied;
+                }
+                let rem = until.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return WakeReason::PollTick;
+                }
+                std::thread::sleep(rem.min(Duration::from_millis(25)));
             }
-            if self.parent_died_now() {
-                return WakeReason::ParentDied;
+        }
+    }
+
+    impl Drop for KqGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.prev_sigterm != SIG_ERR {
+                    signal(SIGTERM, self.prev_sigterm);
+                }
+                if self.prev_sigint != SIG_ERR {
+                    signal(SIGINT, self.prev_sigint);
+                }
             }
-            std::thread::sleep(timeout.min(Duration::from_millis(25)));
-            let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
-            if sig != 0 {
-                return WakeReason::Signal(sig);
-            }
-            if self.parent_died_now() {
-                return WakeReason::ParentDied;
-            }
-            WakeReason::PollTick
         }
     }
 
@@ -571,14 +693,36 @@ pub fn process_footprint_bytes(pid: u32) -> u64 {
     platform::process_footprint_bytes(pid)
 }
 
+pub fn collect_tree_pids_bounded(root_pid: u32, child_pgid: u32, max_pids: usize) -> TreeSnapshot {
+    platform::collect_tree_pids_bounded(root_pid, child_pgid, max_pids)
+}
+
 pub fn collect_tree_pids(root_pid: u32, child_pgid: u32) -> Vec<u32> {
-    platform::collect_tree_pids(root_pid, child_pgid)
+    collect_tree_pids_bounded(root_pid, child_pgid, DEFAULT_MAX_TREE_PIDS).pids
+}
+
+/// Measure summed physical footprint across the supervised tree, failing closed (`Err(seen)`)
+/// if enumeration truncates at `max_pids`.
+pub fn tree_footprint_checked(
+    root_pid: u32,
+    child_pgid: u32,
+    max_pids: usize,
+) -> Result<u64, usize> {
+    let snap = collect_tree_pids_bounded(root_pid, child_pgid, max_pids);
+    if snap.truncated {
+        return Err(snap.pids.len());
+    }
+    let mut total: u64 = 0;
+    for pid in snap.pids {
+        total = total.saturating_add(process_footprint_bytes(pid));
+    }
+    Ok(total)
 }
 
 pub fn tree_footprint_bytes(root_pid: u32, child_pgid: u32) -> u64 {
-    let pids = collect_tree_pids(root_pid, child_pgid);
+    let snap = collect_tree_pids_bounded(root_pid, child_pgid, DEFAULT_MAX_TREE_PIDS);
     let mut total: u64 = 0;
-    for pid in pids {
+    for pid in snap.pids {
         total = total.saturating_add(process_footprint_bytes(pid));
     }
     total
@@ -588,13 +732,13 @@ pub fn tree_footprint_bytes(root_pid: u32, child_pgid: u32) -> u64 {
 /// `setpgid`/`setsid`), then reap the direct child handle.
 pub fn kill_tree(child: &mut Child, child_pid: u32) {
     // Snapshot descendants BEFORE killing the root, while parent->child links are still intact.
-    let first_pass = collect_tree_pids(child_pid, child_pid);
+    let first_pass = collect_tree_pids_bounded(child_pid, child_pid, DEFAULT_MAX_TREE_PIDS).pids;
     platform::send_sigkill_pgid(child_pid);
     for pid in first_pass {
         platform::send_sigkill_pid(pid);
     }
     // Second pass catches any child forked during the kill race.
-    let second_pass = collect_tree_pids(child_pid, child_pid);
+    let second_pass = collect_tree_pids_bounded(child_pid, child_pid, DEFAULT_MAX_TREE_PIDS).pids;
     platform::send_sigkill_pgid(child_pid);
     for pid in second_pass {
         platform::send_sigkill_pid(pid);
@@ -644,6 +788,7 @@ pub fn run_capped(
 
     let deadline = cfg.timeout.map(|d| Instant::now() + d);
     let poll_interval = cfg.poll_interval.max(Duration::from_millis(5));
+    let max_tree_pids = cfg.max_tree_pids.max(1);
     let mut peak_bytes: u64 = 0;
 
     loop {
@@ -654,7 +799,7 @@ pub fn run_capped(
 
         if let Some(status) = child.try_wait()? {
             // Reap any lingering grandchildren left in PGID Q after the direct child exited.
-            let stragglers = collect_tree_pids(child_pid, child_pid);
+            let stragglers = collect_tree_pids_bounded(child_pid, child_pid, DEFAULT_MAX_TREE_PIDS).pids;
             if !stragglers.is_empty() {
                 platform::send_sigkill_pgid(child_pid);
                 for pid in stragglers {
@@ -665,16 +810,26 @@ pub fn run_capped(
         }
 
         if cfg.max_footprint_bytes > 0 {
-            let footprint = tree_footprint_bytes(child_pid, child_pid);
-            if footprint > peak_bytes {
-                peak_bytes = footprint;
-            }
-            if footprint > cfg.max_footprint_bytes {
-                kill_tree(&mut child, child_pid);
-                return Ok(CapTermination::FootprintExceeded {
-                    peak_bytes,
-                    limit_bytes: cfg.max_footprint_bytes,
-                });
+            match tree_footprint_checked(child_pid, child_pid, max_tree_pids) {
+                Ok(footprint) => {
+                    if footprint > peak_bytes {
+                        peak_bytes = footprint;
+                    }
+                    if footprint > cfg.max_footprint_bytes {
+                        kill_tree(&mut child, child_pid);
+                        return Ok(CapTermination::FootprintExceeded {
+                            peak_bytes,
+                            limit_bytes: cfg.max_footprint_bytes,
+                        });
+                    }
+                }
+                Err(seen) => {
+                    kill_tree(&mut child, child_pid);
+                    return Ok(CapTermination::TreeTruncated {
+                        seen,
+                        limit: max_tree_pids,
+                    });
+                }
             }
         }
 

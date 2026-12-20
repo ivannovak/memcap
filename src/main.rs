@@ -3,8 +3,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use memcap::{
-    CapConfig, CapTermination, DEFAULT_MAX_FOOTPRINT_MIB, DEFAULT_POLL_MS, EXIT_FOOTPRINT,
-    EXIT_PARENT_DIED, EXIT_TIMEOUT, run_capped,
+    CapConfig, CapTermination, DEFAULT_MAX_FOOTPRINT_MIB, DEFAULT_MAX_TREE_PIDS, DEFAULT_POLL_MS,
+    EXIT_FOOTPRINT, EXIT_PARENT_DIED, EXIT_TIMEOUT, run_capped,
 };
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -20,11 +20,21 @@ fn parse_u64_flag(flag: &str, raw: Option<OsString>) -> Result<u64, String> {
         .map_err(|_| format!("memcap: invalid integer for {flag}: {s}"))
 }
 
+fn usage() {
+    eprintln!(
+        "usage: memcap [--max-footprint-mib N] [--poll-ms N] [--timeout-ms N] [--max-tree-pids N] [--no-parent-tether] -- <cmd> [args...]"
+    );
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut max_mib: u64 = env_u64("MEMCAP_MAX_FOOTPRINT_MIB").unwrap_or(DEFAULT_MAX_FOOTPRINT_MIB);
     let mut poll_ms: u64 = env_u64("MEMCAP_POLL_MS").unwrap_or(DEFAULT_POLL_MS);
     let mut timeout_ms: Option<u64> = env_u64("MEMCAP_TIMEOUT_MS");
+    let mut max_tree_pids: usize = env_u64("MEMCAP_MAX_TREE_PIDS")
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_TREE_PIDS);
     let mut parent_tether = true;
     let mut cmd_args: Vec<OsString> = Vec::new();
     let mut in_cmd = false;
@@ -65,11 +75,22 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            Some("--max-tree-pids") => match parse_u64_flag("--max-tree-pids", args.next()) {
+                Ok(v) if v > 0 => {
+                    max_tree_pids = usize::try_from(v).unwrap_or(DEFAULT_MAX_TREE_PIDS);
+                }
+                Ok(_) => {
+                    eprintln!("memcap: --max-tree-pids must be > 0");
+                    return ExitCode::from(2);
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::from(2);
+                }
+            },
             Some("--no-parent-tether") => parent_tether = false,
             Some("--help") | Some("-h") => {
-                eprintln!(
-                    "usage: memcap [--max-footprint-mib N] [--poll-ms N] [--timeout-ms N] [--no-parent-tether] -- <cmd> [args...]"
-                );
+                usage();
                 return ExitCode::from(0);
             }
             Some(flag) if flag.starts_with('-') => {
@@ -84,9 +105,7 @@ fn main() -> ExitCode {
     }
 
     if cmd_args.is_empty() {
-        eprintln!(
-            "usage: memcap [--max-footprint-mib N] [--poll-ms N] [--timeout-ms N] [--no-parent-tether] -- <cmd> [args...]"
-        );
+        usage();
         return ExitCode::from(2);
     }
 
@@ -95,6 +114,7 @@ fn main() -> ExitCode {
         poll_interval: Duration::from_millis(poll_ms),
         timeout: timeout_ms.map(Duration::from_millis),
         parent_tether,
+        max_tree_pids,
     };
 
     match run_capped(&cmd_args[0], &cmd_args[1..], &cfg) {
@@ -107,6 +127,10 @@ fn main() -> ExitCode {
             eprintln!(
                 "memcap: reason=footprint_exceeded peak_bytes={peak_bytes} limit_bytes={limit_bytes}"
             );
+            ExitCode::from(EXIT_FOOTPRINT as u8)
+        }
+        Ok(CapTermination::TreeTruncated { seen, limit }) => {
+            eprintln!("memcap: reason=tree_truncated seen={seen} limit={limit}");
             ExitCode::from(EXIT_FOOTPRINT as u8)
         }
         Ok(CapTermination::TimedOut) => {

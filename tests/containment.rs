@@ -299,3 +299,169 @@ fn sigterm_to_memcap_kills_child_tree_cleanly() {
 
     assert!(bg_dead, "background child pid {bg_pid} survived SIGTERM to memcap");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn instrument_distinguishes_phys_footprint_from_resident_size() {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    const PROT_READ: i32 = 1;
+    const MAP_SHARED: i32 = 1;
+    const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut std::ffi::c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut std::ffi::c_void;
+        fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+    }
+
+    let path = unique_tmp_file("mmap-ro");
+    let size: usize = 64 * 1024 * 1024;
+    let chunk = vec![0x5Au8; 1024 * 1024];
+    {
+        let mut f = fs::File::create(&path).expect("create 64 MiB temp file");
+        for _ in 0..64 {
+            f.write_all(&chunk).expect("write chunk");
+        }
+        f.sync_all().expect("sync temp file");
+    }
+
+    let file = fs::File::open(&path).expect("open temp file read-only");
+    let before = memcap::process_footprint_bytes(std::process::id());
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            size,
+            PROT_READ,
+            MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(ptr, MAP_FAILED, "mmap failed");
+
+    // Fault every 16 KiB page read-only so ri_resident_size grows by ~64 MiB while
+    // ri_phys_footprint stays flat (~0 MiB).
+    let mut acc: u8 = 0;
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+    for off in (0..size).step_by(16 * 1024) {
+        acc ^= unsafe { std::ptr::read_volatile(&bytes[off]) };
+    }
+    std::hint::black_box(acc);
+    let after = memcap::process_footprint_bytes(std::process::id());
+
+    unsafe {
+        let _ = munmap(ptr, size);
+    }
+    drop(file);
+    let _ = fs::remove_file(&path);
+
+    let delta = after.saturating_sub(before);
+    assert!(
+        delta < 16 * 1024 * 1024,
+        "clean 64 MiB read-only mmap inflated process_footprint_bytes by {} MiB (before={before}, after={after}); likely reading ri_resident_size (offset 64) instead of ri_phys_footprint (offset 72)!",
+        delta / (1024 * 1024)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn library_run_capped_restores_caller_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    // Install SIG_DFL explicitly before calling run_capped so we know the exact prior disposition.
+    unsafe {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+    }
+
+    let cfg = memcap::CapConfig::default();
+    let res = memcap::run_capped(
+        &std::ffi::OsString::from("sh"),
+        &[std::ffi::OsString::from("-c"), std::ffi::OsString::from("exit 0")],
+        &cfg,
+    )
+    .expect("run_capped");
+    assert_eq!(res, memcap::CapTermination::Exited(0));
+
+    let prev_term = unsafe { signal(SIGTERM, SIG_DFL) };
+    let prev_int = unsafe { signal(SIGINT, SIG_DFL) };
+    assert_ne!(prev_term, SIG_IGN, "run_capped left SIGTERM set to SIG_IGN in caller");
+    assert_ne!(prev_int, SIG_IGN, "run_capped left SIGINT set to SIG_IGN in caller");
+    assert_eq!(prev_term, SIG_DFL, "SIGTERM disposition was not restored to SIG_DFL");
+    assert_eq!(prev_int, SIG_DFL, "SIGINT disposition was not restored to SIG_DFL");
+}
+
+#[test]
+fn tree_truncation_fails_closed_and_kills_tree() {
+    let pidfile1 = unique_tmp_file("trunc-1");
+    let pidfile2 = unique_tmp_file("trunc-2");
+    let cmd = format!(
+        "sleep 10 & echo $! > {}; sleep 10 & echo $! > {}; wait",
+        pidfile1.to_string_lossy(),
+        pidfile2.to_string_lossy()
+    );
+    // 3 processes in tree (sh + 2 sleeps) with --max-tree-pids 2 MUST trigger fail-closed truncation!
+    let out = Command::new(memcap_bin())
+        .args([
+            "--max-footprint-mib",
+            "512",
+            "--poll-ms",
+            "25",
+            "--timeout-ms",
+            "3000",
+            "--max-tree-pids",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            &cmd,
+        ])
+        .output()
+        .expect("spawn memcap");
+
+    let p1 = wait_for_pid_file(&pidfile1, Duration::from_millis(100));
+    let p2 = wait_for_pid_file(&pidfile2, Duration::from_millis(100));
+    let _ = fs::remove_file(&pidfile1);
+    let _ = fs::remove_file(&pidfile2);
+
+    let d1 = p1.is_none_or(|p| wait_until_dead(p, Duration::from_millis(500)));
+    let d2 = p2.is_none_or(|p| wait_until_dead(p, Duration::from_millis(500)));
+    if let Some(p) = p1
+        && !d1
+    {
+        force_kill(p);
+    }
+    if let Some(p) = p2
+        && !d2
+    {
+        force_kill(p);
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(137),
+        "expected exit 137 on tree truncation; got {:?}, stderr={stderr}",
+        out.status.code()
+    );
+    assert!(
+        stderr.contains("reason=tree_truncated"),
+        "expected reason=tree_truncated diagnostic, got: {stderr}"
+    );
+    assert!(d1 && d2, "descendants survived fail-closed tree truncation kill");
+}

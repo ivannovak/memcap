@@ -1,0 +1,19 @@
+[package]
+name = "memcap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Zero-dependency OS-level physical-footprint ceiling and parent-death process-tree supervisor for macOS and Linux"
+repository = "https://github.com/ivannovak/memcap"
+readme = "README.md"
+keywords = ["memory", "rusage", "supervisor", "macos", "process"]
+categories = ["command-line-utilities", "os"]
+
+[lib]
+name = "memcap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "memcap"
+path = "src/main.rs"
